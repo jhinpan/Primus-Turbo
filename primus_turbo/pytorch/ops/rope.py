@@ -11,6 +11,8 @@ Public API:
     - ``fused_qkv_rmsnorm_rope(qkv, q_gamma, k_gamma, freqs, qkv_split_arg_list, eps) -> (q, k, v[, gate])``
     - ``dit_qk_norm_rope(qkv, w_q, w_k, cos, sin, eps, ...) -> (q, k, v)`` and its tables,
       ``dit_qk_norm_rope_cos_sin(freqs, dtype) -> (cos, sin)``
+    - ``qk_rmsnorm_rope_across_heads(qkv, gamma_q, gamma_k, freqs_cos, freqs_sin, eps) -> (q, k, v)``: RMSNorm over all
+      heads of q and k (Wan DiT self-attention), then interleaved RoPE
 """
 
 from __future__ import annotations
@@ -26,6 +28,15 @@ from primus_turbo.pytorch.kernels.rope.dit_qk_norm_rope_impl import (
     dit_qk_norm_rope_op,
     source_layout,
     split_streams,
+)
+from primus_turbo.pytorch.kernels.rope.qk_rmsnorm_rope_across_heads_impl import (
+    _SUPPORTED_N as _ACROSS_HEADS_N,
+)
+from primus_turbo.pytorch.kernels.rope.qk_rmsnorm_rope_across_heads_impl import (
+    HD as _ACROSS_HEADS_HD,
+)
+from primus_turbo.pytorch.kernels.rope.qk_rmsnorm_rope_across_heads_impl import (
+    qk_rmsnorm_rope_across_heads_check,
 )
 from primus_turbo.pytorch.kernels.rope.qk_rmsnorm_rope_impl import (
     qk_rmsnorm_rope_bwd_impl,
@@ -43,6 +54,7 @@ __all__ = [
     "fused_qkv_rmsnorm_rope",
     "dit_qk_norm_rope",
     "dit_qk_norm_rope_cos_sin",
+    "qk_rmsnorm_rope_across_heads",
 ]
 
 
@@ -335,3 +347,38 @@ def dit_qk_norm_rope(
         qkv, w_q, w_k, cos, sin, txt_qkv, w_txt_q, w_txt_k, bias, txt_bias, float(eps), layout, rope,
         bool(round_normed), v_out, txt_seq_len,
     )  # fmt: skip
+
+
+class _QKRMSNormRoPEAcrossHeadsFunction(torch.autograd.Function):
+    """Autograd glue over the two registered operators. The forward operator cannot return v (a view of ``qkv``: AOTAutograd
+    refuses custom operators with alias annotations), so v is sliced here, and the gradient formula lives here too."""
+
+    @staticmethod
+    def forward(ctx, qkv, gamma_q, gamma_k, cos, sin, eps):
+        q, k, rq, rk = torch.ops.primus_turbo.qk_rmsnorm_rope_across_heads(
+            qkv, gamma_q, gamma_k, cos, sin, eps
+        )
+        ctx.save_for_backward(qkv, gamma_q, gamma_k, cos, sin, rq, rk)
+        ctx.mark_non_differentiable(rq, rk)
+        return q, k, qkv[:, 2 * _ACROSS_HEADS_N :], rq, rk
+
+    @staticmethod
+    def backward(ctx, dq, dk, dv, _drq, _drk):
+        qkv, gamma_q, gamma_k, cos, sin, rq, rk = ctx.saved_tensors
+        if dv is None:
+            dv = qkv.new_zeros((qkv.shape[0], _ACROSS_HEADS_N))
+        dqkv, dgq, dgk = torch.ops.primus_turbo.qk_rmsnorm_rope_across_heads_bwd(
+            dq, dk, dv, qkv, gamma_q, gamma_k, cos, sin, rq, rk
+        )
+        return dqkv, dgq, dgk, None, None, None
+
+
+def qk_rmsnorm_rope_across_heads(qkv, gamma_q, gamma_k, freqs_cos, freqs_sin, eps=1e-6):
+    """qkv [T, 3*5120] bf16 (T = B*S, S = freqs_cos.shape[1]); freqs [1, S, 1, 128] (any float dtype); returns q [T,5120], k [T,5120]
+    (norm + RoPE applied, bf16) and v, a view of qkv [T,5120]."""
+    qk_rmsnorm_rope_across_heads_check(qkv, gamma_q, gamma_k, freqs_cos, freqs_sin, eps)
+    S = freqs_cos.shape[1]
+    cos2 = freqs_cos.reshape(S, _ACROSS_HEADS_HD.value).contiguous()
+    sin2 = freqs_sin.reshape(S, _ACROSS_HEADS_HD.value).contiguous()
+    q, k, v, _rq, _rk = _QKRMSNormRoPEAcrossHeadsFunction.apply(qkv, gamma_q, gamma_k, cos2, sin2, float(eps))
+    return q, k, v
