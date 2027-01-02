@@ -275,8 +275,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB", 5120, "expected a non-negative integer (MiB)"
     ),
     # Most per-slot scratch, in MiB, the FlyDSL gfx950 sparse-MLA backward of the has_rope form holds at once (16384
-    # when unset). The backward stores, per (token, top-k slot) pair, one 576-wide row and two 64-wide rows between
-    # its kernels: 1408 bytes, so 2.75 GiB per 1024 tokens at top-k 2048. It runs the tokens in chunks that fit this
+    # when unset). The backward stores, per (token, top-k slot) pair, one 576-wide interm row between
+    # its kernels: 1152 bytes, so 2.25 GiB per 1024 tokens at top-k 2048. It runs the tokens in chunks that fit this
     # budget, and one token's slots at least (below that, 0 included). Read at every such backward (through the
     # cache); a value that is not a non-negative integer raises ValueError.
     "PRIMUS_TURBO_SPARSE_MLA_BWD_SCRATCH_MB": env_non_negative_int(
